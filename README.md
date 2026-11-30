@@ -26,6 +26,8 @@ LVDS, 1 GB RAM, gigabit Ethernet, SD boot), with:
 | `gsm/` | Docker image: osmo-trx-soapy + Osmocom stack, **ready to configure, nothing configured** |
 | `docs/RESEAU-sdr.md` | network setup between the board and the PC (ports, firewall, tuning) |
 | `docs/2G-osmocom.md`, `docs/ECO-energie.md` | 2G notes, eco mode measurements |
+| `edgephy/` | EuroDOCSIS edge PHY image (4 × J.83-A downstream in the FPGA, daemon, HLS cores), used as extra downstreams of the Pluto 7020 CMTS: 8 DS at 343-364 Mbit/s with sdr-cmts `--ds-gap 306e6:48e6`; restart fix of the daemon, [README](edgephy/README.md) (French) |
+| `docs/VERIF-SUR-PLACE-7010.md` | on-site checklist when the board is gone from the network (French) |
 
 Docs are in French; commands and config snippets are universal.
 
