@@ -1,0 +1,15 @@
+# Image d essai : pluto-srsran:ts + mesure de la marge TX, trous RX, lissage TX (soapy-tx-marge.patch) + entrypoint.sh
+# à jour, sans tout reconstruire (une reconstruction complète demande ~4 Go libres).
+# Construction : docker build -f Dockerfile.marge -t pluto-srsran:marge .
+FROM pluto-srsran:ts
+COPY soapy-*.patch /tmp/
+RUN git clone -b sdr_gadget_timestamping https://github.com/pgreenland/SoapyPlutoSDR.git /tmp/sm \
+ && git -C /tmp/sm checkout -q 2bbf771 \
+ && for p in /tmp/soapy-*.patch; do patch -d /tmp/sm -p1 < "$p" || exit 1; done \
+ && cmake -S /tmp/sm -B /tmp/sm/build -DCMAKE_BUILD_TYPE=Release \
+ && cmake --build /tmp/sm/build -j"$(nproc)" && cmake --install /tmp/sm/build \
+ && ldconfig && rm -rf /tmp/sm /tmp/soapy-*.patch
+# Lissage par défaut de l'envoi vers la carte (soapy-tx-marge.patch) ; docker run -e SOAPY_PLUTO_TX_GROUP=0 pour l'enlever
+ENV SOAPY_PLUTO_TX_GROUP=2 SOAPY_PLUTO_TX_GAP_US=auto SOAPY_PLUTO_TX_SPREAD=0.3
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh

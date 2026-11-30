@@ -1,0 +1,65 @@
+--- a/thread_read.c
++++ b/thread_read.c
+@@ -86,6 +86,8 @@
+ 	bool gso;
+ 	size_t gso_msgs;
+ 	struct mmsghdr *arr_gso_hdrs;
++	/* Paced GSO send (SDR_IP_GADGET_TX_GAP_US): one GSO message every gap, instead of the whole buffer at once */
++	long gso_gap_ns;
+ 	union { char buf[CMSG_SPACE(sizeof(uint16_t))]; struct cmsghdr align; } gso_cmsg;
+ 
+ 	/* Current sequence number / timestamp */
+@@ -306,6 +308,15 @@
+ 	{
+ 		size_t per = GSO_MAX_SEGS(state.thread_args->udp_packet_size);
+ 		if (per < 2) per = 2;
++		/*
++		** Smaller GSO messages (SDR_IP_GADGET_GSO_SEGS=n datagrams each) and optional spacing between them
++		** (SDR_IP_GADGET_TX_GAP_US=g): the Zynq-7000 GEM shares one DMA master between TX and RX, and a whole
++		** buffer sent back to back delays the reception enough to overrun its RX FIFO (rx_overruns).
++		*/
++		const char *segs_env = getenv("SDR_IP_GADGET_GSO_SEGS"), *gap_env = getenv("SDR_IP_GADGET_TX_GAP_US");
++		if (segs_env && atoi(segs_env) >= 1 && (size_t)atoi(segs_env) < per) per = (size_t)atoi(segs_env);
++		state.gso_gap_ns = gap_env ? atol(gap_env) * 1000L : 0L;
++		if (state.gso_gap_ns < 0) state.gso_gap_ns = 0;
+ 		state.gso_msgs = (state.packets_per_buffer + per - 1) / per;
+ 		state.arr_gso_hdrs = calloc(state.gso_msgs, sizeof(struct mmsghdr));
+ 		struct cmsghdr *cm = (struct cmsghdr *)state.gso_cmsg.buf;
+@@ -325,7 +336,8 @@
+ 			state.arr_gso_hdrs[m].msg_hdr.msg_control = state.gso_cmsg.buf;
+ 			state.arr_gso_hdrs[m].msg_hdr.msg_controllen = sizeof(state.gso_cmsg.buf);
+ 		}
+-		fprintf(stderr, "RX: UDP GSO enabled, %zu message(s) per buffer\n", state.gso_msgs);
++		fprintf(stderr, "RX: UDP GSO enabled, %zu message(s) per buffer, %zu datagram(s) each, %ld us apart\n",
++				state.gso_msgs, per, state.gso_gap_ns / 1000L);
+ 	}
+ 
+ 	/* Summarize info */
+@@ -466,6 +478,27 @@
+ 		buffer += state->packet_payload_size;
+ 	}
+ 
++	if (state->gso && (state->gso_gap_ns > 0) && (state->gso_msgs > 1))
++	{
++		/* Paced: one GSO message, then wait until the next slot */
++		struct timespec t;
++		clock_gettime(CLOCK_MONOTONIC, &t);
++		size_t m;
++		for (m = 0; m < state->gso_msgs; m++)
++		{
++			if (m)
++			{
++				t.tv_nsec += state->gso_gap_ns;
++				while (t.tv_nsec >= 1000000000L) { t.tv_nsec -= 1000000000L; t.tv_sec++; }
++				clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL);
++			}
++			if (1 != sendmmsg(state->thread_args->output_fd, &state->arr_gso_hdrs[m], 1, 0)) break;
++		}
++		if (m == state->gso_msgs) goto sent_ok;
++		/* Failure on the first message: let the unpaced path below retry and detect a GSO refusal. Failure
++		** later: some datagrams already left, do not send them twice. */
++		if (m > 0) goto sent_ok;
++	}
+ 	if (state->gso)
+ 	{
+ 		int sent = sendmmsg(state->thread_args->output_fd, state->arr_gso_hdrs, state->gso_msgs, 0);
