@@ -1,0 +1,340 @@
+diff --git a/PlutoSDR_Marge.hpp b/PlutoSDR_Marge.hpp
+new file mode 100644
+index 0000000..2bad512
+--- /dev/null
++++ b/PlutoSDR_Marge.hpp
+@@ -0,0 +1,172 @@
++// Mesure de la marge d'émission (variable d'environnement SOAPY_PLUTO_MARGE=1, sinon rien ne change).
++//
++// « Maintenant », en ticks de la carte, est estimé depuis la réception : à chaque bloc RX complet, on note
++// l'écart entre son heure d'arrivée (horloge monotone du PC) et l'instant de son dernier échantillon. Le plus
++// petit écart sur ~1 à 2 s (le bloc arrivé le plus vite) sert de référence : maintenant ≈ (t_PC − écart_min) × fs.
++// L'estimation est en retard de la latence RX minimale (constante) : comparer les marges entre elles, et
++// étalonner le seuil de rejet avec tsloop (avance connue).
++// Marge d'un bloc TX = tick de son premier échantillon − maintenant estimé, relevée quand le bloc est mis en file
++// (fin de l'écriture de l'application) et quand ses datagrammes partent. Bilan toutes les 5 s dans le journal Soapy.
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdlib>
++#include <limits>
++#include <mutex>
++#include <vector>
++
++#include <SoapySDR/Logger.hpp>
++
++namespace pluto_marge
++{
++	inline bool enabled()
++	{
++		static const bool e = (getenv("SOAPY_PLUTO_MARGE") != nullptr);
++		return e;
++	}
++
++	inline double now_ns()
++	{
++		return double(std::chrono::duration_cast<std::chrono::nanoseconds>(
++			std::chrono::steady_clock::now().time_since_epoch()).count());
++	}
++
++	// Écart minimal arrivée − capture, fenêtres de 1 s (une seule écriture : le fil RX)
++	struct horloge
++	{
++		std::atomic<double> min_cur{std::numeric_limits<double>::infinity()};
++		std::atomic<double> min_prev{std::numeric_limits<double>::infinity()};
++		double win_start = 0;
++
++		void rx_block(uint64_t tick_end, double rate)
++		{
++			const double t = now_ns(), off = t - double(tick_end) / rate * 1e9;
++			if (t - win_start > 1e9) {
++				min_prev.store(min_cur.load());
++				min_cur.store(off);
++				win_start = t;
++			} else if (off < min_cur.load()) {
++				min_cur.store(off);
++			}
++		}
++
++		// maintenant en ticks ; faux tant qu'aucun bloc RX n'est arrivé
++		bool now_tick(double rate, double &tick) const
++		{
++			const double m = std::min(min_cur.load(), min_prev.load());
++			if (!(m < std::numeric_limits<double>::infinity())) return false;
++			tick = (now_ns() - m) * rate / 1e9;
++			return true;
++		}
++	};
++
++	inline horloge &horloge_ref()
++	{
++		static horloge h;
++		return h;
++	}
++
++	// Histogramme des marges (µs), tranches de 50 µs de −5 ms à +15 ms
++	struct stats
++	{
++		static constexpr int LO = -5000, STEP = 50, NB = 400;
++		std::mutex m;
++		std::vector<uint32_t> h = std::vector<uint32_t>(NB, 0);
++		uint64_t n = 0;
++		double vmin = 1e30;
++
++		void add(double us)
++		{
++			std::lock_guard<std::mutex> l(m);
++			int b = int((us - LO) / STEP);
++			b = std::max(0, std::min(NB - 1, b));
++			h[b]++;
++			n++;
++			vmin = std::min(vmin, us);
++		}
++
++		// bilan puis remise à zéro
++		void report(const char *name)
++		{
++			std::lock_guard<std::mutex> l(m);
++			if (n == 0) return;
++			auto quant = [&](double q) {
++				uint64_t want = uint64_t(q * double(n)), acc = 0;
++				for (int b = 0; b < NB; b++) { acc += h[b]; if (acc > want) return LO + b * STEP; }
++				return LO + NB * STEP;
++			};
++			auto below = [&](int us) {
++				uint64_t acc = 0;
++				for (int b = 0; b < NB && LO + (b + 1) * STEP <= us; b++) acc += h[b];
++				return acc;
++			};
++			SoapySDR_logf(SOAPY_SDR_WARNING,
++				"marge TX %s : %llu blocs, min %.0f us, 1 %% %d us, 10 %% %d us, mediane %d us ; "
++				"sous 1,0 ms : %llu, sous 1,5 ms : %llu, sous 2,0 ms : %llu",
++				name, (unsigned long long)n, vmin, quant(0.01), quant(0.10), quant(0.50),
++				(unsigned long long)below(1000), (unsigned long long)below(1500), (unsigned long long)below(2000));
++			std::fill(h.begin(), h.end(), 0);
++			n = 0;
++			vmin = 1e30;
++		}
++	};
++
++	inline stats &st_file() { static stats s; return s; }
++	inline stats &st_envoi() { static stats s; return s; }
++
++	// Trous dans le flux RX (tick du bloc reçu ≠ tick attendu), à deux endroits :
++	//  - « fil » : blocs complets reconstitués par le fil RX du pilote (trous venus de la carte : DMA RX qui
++	//    déborde, gadget en retard, datagrammes perdus ; et blocs jetés au réassemblage côté PC) ;
++	//  - « appli » : blocs effectivement lus par l'application (en plus : blocs écrasés quand la file de 16 blocs
++	//    est pleine parce que l'application lit trop lentement).
++	// Bilan toutes les 5 s par le fil RX. Un seul écrivain par compteur ; lectures atomiques.
++	struct trous
++	{
++		uint64_t next = 0;
++		bool have = false;
++		std::atomic<uint64_t> blocs{0}, nb{0}, manquants{0}, arriere{0}, max{0};
++
++		void bloc(uint64_t seqno, uint64_t n)
++		{
++			if (have && seqno != next) {
++				if (seqno > next) {
++					nb++;
++					manquants += seqno - next;
++					if (seqno - next > max) max = seqno - next;
++				} else {
++					arriere++;
++				}
++			}
++			next = seqno + n;
++			have = true;
++			blocs++;
++		}
++
++		void report(const char *name, double rate)
++		{
++			const uint64_t b = blocs.exchange(0), t = nb.exchange(0), m = manquants.exchange(0),
++				a = arriere.exchange(0), x = max.exchange(0);
++			SoapySDR_logf(SOAPY_SDR_WARNING,
++				"trous RX %s : %llu blocs, %llu trous, %llu echantillons manquants (%.3f ms), plus grand %.3f ms, "
++				"%llu retours en arriere",
++				name, (unsigned long long)b, (unsigned long long)t, (unsigned long long)m, double(m) / rate * 1e3,
++				double(x) / rate * 1e3, (unsigned long long)a);
++		}
++	};
++
++	inline trous &trous_fil() { static trous t; return t; }
++	inline trous &trous_appli() { static trous t; return t; }
++	// blocs jetés au réassemblage côté PC (datagramme manquant, désordonné ou dupliqué)
++	inline std::atomic<uint64_t> &rx_reassemblage() { static std::atomic<uint64_t> n{0}; return n; }
++
++	// marge d'un bloc dont le premier échantillon est au tick « seqno »
++	inline void record(stats &s, uint64_t seqno, double rate)
++	{
++		double now;
++		if (!horloge_ref().now_tick(rate, now)) return;
++		s.add((double(seqno) - now) / rate * 1e6);
++	}
++}
+diff --git a/PlutoSDR_RXStreamerIPGadget.cpp b/PlutoSDR_RXStreamerIPGadget.cpp
+index 30a13a7..f8ddd9c 100644
+--- a/PlutoSDR_RXStreamerIPGadget.cpp
++++ b/PlutoSDR_RXStreamerIPGadget.cpp
+@@ -15,6 +15,7 @@
+ #include <SoapySDR/Time.hpp>
+ 
+ #include "PlutoSDR_TimestampEvery.hpp"
++#include "PlutoSDR_Marge.hpp"
+ 
+ #include "sdr_ip_gadget_types.h"
+ 
+@@ -145,6 +146,8 @@ size_t rx_streamer_ip_gadget::recv(void * const *buffs,
+ 
+ 		// Grab timestamp or sequence number
+ 		curr_buffer_timestamp = curr_buffer->seqno;
++		if (pluto_marge::enabled())
++			pluto_marge::trous_appli().bloc(curr_buffer->seqno, curr_buffer_samples_remaining);
+ 	}
+ 
+ 	// Work out how many items to copy
+@@ -416,6 +419,7 @@ void rx_streamer_ip_gadget::thread_func(uint32_t curr_enabled_channels, uint32_t
+ 
+ 	// Track timestamps
+ 	uint64_t last_seqno = 0;
++	double marge_rx_report = pluto_marge::now_ns();
+ 
+ 	// Keep running until told to stop
+ 	size_t buffers_to_drop = 32; // Ensure anything kicking around in the queues and buffers is dropped
+@@ -481,6 +485,7 @@ void rx_streamer_ip_gadget::thread_func(uint32_t curr_enabled_channels, uint32_t
+ 			   )
+ 			{
+ 				/* Either an out of order, or duplicate block, reset buffer */
++				if (pluto_marge::enabled()) pluto_marge::rx_reassemblage()++;
+ 				buffer_used = 0;
+ 
+ 				/* Drop packet */
+@@ -510,6 +515,19 @@ void rx_streamer_ip_gadget::thread_func(uint32_t curr_enabled_channels, uint32_t
+ 
+ 			// Push buffer into fifo without blocking
+ 			buffer->seqno = hdr.seqno;
++			if (pluto_marge::enabled()) {
++				const uint64_t nech = curr_buffer_size_bytes / sample_size_bytes;
++				pluto_marge::horloge_ref().rx_block(hdr.seqno + nech, double(sample_rate));
++				pluto_marge::trous_fil().bloc(hdr.seqno, nech);
++				const double t = pluto_marge::now_ns();
++				if (t - marge_rx_report > 5e9) {
++					pluto_marge::trous_fil().report("(fil, venus de la carte ou du reseau)", double(sample_rate));
++					pluto_marge::trous_appli().report("(lus par l'application)", double(sample_rate));
++					SoapySDR_logf(SOAPY_SDR_WARNING, "trous RX : %llu blocs jetes au reassemblage cote PC",
++						(unsigned long long)pluto_marge::rx_reassemblage().exchange(0));
++					marge_rx_report = t;
++				}
++			}
+ 			queue.push(buffer, false, 0);
+ 
+ 			// Create new buffer
+diff --git a/PlutoSDR_TXStreamerIPGadget.cpp b/PlutoSDR_TXStreamerIPGadget.cpp
+index d8d9537..629a915 100644
+--- a/PlutoSDR_TXStreamerIPGadget.cpp
++++ b/PlutoSDR_TXStreamerIPGadget.cpp
+@@ -1,4 +1,7 @@
+ #include <cstring>
++#include <cstdlib>
++#include <ctime>
++#include <algorithm>
+ 
+ #include <sched.h>
+ #include <pthread.h>
+@@ -14,6 +17,7 @@
+ #include <SoapySDR/Time.hpp>
+ 
+ #include "PlutoSDR_TimestampEvery.hpp"
++#include "PlutoSDR_Marge.hpp"
+ 
+ #include "sdr_ip_gadget_types.h"
+ 
+@@ -319,6 +323,9 @@ int tx_streamer_ip_gadget::flush(const long timeoutUs)
+ {
+ 	int result = 0;
+ 
++	if (pluto_marge::enabled() && curr_buffer)
++		pluto_marge::record(pluto_marge::st_file(), curr_buffer->seqno, double(sample_rate));
++
+ 	if (!queue.push(curr_buffer, (timeoutUs > 0), timeoutUs)) {
+ 		// Failed to push entry within timeout
+ 		result = SOAPY_SDR_TIMEOUT;
+@@ -450,6 +457,28 @@ void tx_streamer_ip_gadget::thread_func(uint32_t curr_enabled_channels, uint32_t
+ 	// Declare buffer
+ 	std::shared_ptr<seq_payload_t> buffer;
+ 
++	// Optional pacing of the datagrams of a block (environment, read once per stream):
++	//  SOAPY_PLUTO_TX_GROUP=n   : n datagrams per send (0 or unset: whole block at once, as upstream)
++	//  SOAPY_PLUTO_TX_GAP_US=g  : g us between sends, or "auto": the block is spread over SOAPY_PLUTO_TX_SPREAD
++	//                             (default 0.3) of its own duration, whatever the rate (6-50 PRB, 8 or 16 bits).
++	// Under load srsenb sends several late blocks back to back; capping the instantaneous rate keeps these
++	// catch-up bursts from overrunning the board's Ethernet receive FIFO (Zynq-7000 GEM).
++	const char *grp_env = getenv("SOAPY_PLUTO_TX_GROUP"), *gap_env = getenv("SOAPY_PLUTO_TX_GAP_US");
++	const char *spread_env = getenv("SOAPY_PLUTO_TX_SPREAD");
++	const size_t tx_group = grp_env ? (size_t)std::max(0, atoi(grp_env)) : 0;
++	long tx_gap_ns = 0;
++	if (tx_group && gap_env && (0 == strcmp(gap_env, "auto"))) {
++		const double spread = spread_env ? std::min(0.9, std::max(0.0, atof(spread_env))) : 0.3;
++		const size_t intervals = (packets_per_buffer + tx_group - 1) / tx_group - 1;
++		const double block_ns = 1e9 * double(curr_buffer_size_samples) / double(sample_rate > 0 ? sample_rate : 1);
++		tx_gap_ns = intervals ? long(spread * block_ns / double(intervals)) : 0;
++	} else if (gap_env) {
++		tx_gap_ns = std::max(0L, atol(gap_env)) * 1000L;
++	}
++	if (tx_group) SoapySDR_logf(SOAPY_SDR_WARNING, "TX pacing: %zu datagrams every %ld us (%zu datagrams per block)",
++		tx_group, tx_gap_ns / 1000, packets_per_buffer);
++	double marge_last_report = pluto_marge::now_ns();
++
+ 	// Keep running until told to stop
+ 	while (!thread_stop.load()) {
+ 		// Read buffer from queue with 1s timeout
+@@ -466,10 +495,41 @@ void tx_streamer_ip_gadget::thread_func(uint32_t curr_enabled_channels, uint32_t
+ 				payload += udp_payload_size;
+ 			}
+ 
+-			/* Send all datagrams with single system call :-) */
+-			if ((int)packets_per_buffer != sendmmsg(sock_data, arr_mmsg_hdrs, packets_per_buffer, 0))
+-			{
+-				/* Send failed */
++			if (tx_group == 0) {
++				/* Send all datagrams with single system call :-) */
++				if ((int)packets_per_buffer != sendmmsg(sock_data, arr_mmsg_hdrs, packets_per_buffer, 0))
++				{
++					/* Send failed */
++				}
++			} else {
++				/*
++				** Paced send (SOAPY_PLUTO_TX_GROUP=n, SOAPY_PLUTO_TX_GAP_US=g): n datagrams every g us, so that
++				** the board's Ethernet MAC (Zynq-7000 GEM) does not receive a whole block back to back.
++				*/
++				struct timespec t;
++				clock_gettime(CLOCK_MONOTONIC, &t);
++				for (size_t k = 0; k < packets_per_buffer; k += tx_group) {
++					if (k) {
++						t.tv_nsec += tx_gap_ns;
++						while (t.tv_nsec >= 1000000000L) { t.tv_nsec -= 1000000000L; t.tv_sec++; }
++						clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL);
++					}
++					const size_t m = std::min(tx_group, packets_per_buffer - k);
++					if ((int)m != sendmmsg(sock_data, arr_mmsg_hdrs + k, m, 0))
++					{
++						/* Send failed */
++					}
++				}
++			}
++
++			if (pluto_marge::enabled()) {
++				pluto_marge::record(pluto_marge::st_envoi(), buffer->seqno, double(sample_rate));
++				const double t = pluto_marge::now_ns();
++				if (t - marge_last_report > 5e9) {
++					pluto_marge::st_file().report("(mise en file)");
++					pluto_marge::st_envoi().report("(envoi)");
++					marge_last_report = t;
++				}
+ 			}
+ 		}
+ 	}

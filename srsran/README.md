@@ -140,3 +140,37 @@ Pièges rencontrés :
 | `soapy-bbrate-log.patch` | code d'erreur et débit dans « Unable to set BB rate » |
 
 Le pilote est compilé après srsRAN dans le Dockerfile : changer un patch ne recompile pas srsRAN.
+
+## Mesurer la marge TX et alléger srsenb (2026-11-29, essai)
+
+À 25 PRB, srsenb utilise les débits réduits de srsRAN (`expert.lte_sample_rates = false`) : 5,76 Méch/s, et
+non 7,68. Un bloc de `timestamp_every` = 5 760 vaut donc exactement une sous-trame (de même 1 920, 3 840 et
+11 520 pour 6, 15 et 50 PRB) : les blocs sont déjà calés sur les sous-trames.
+
+Image `pluto-srsran:marge` (`Dockerfile.marge`, construite par-dessus `pluto-srsran:ts`) : pilote Soapy avec
+`soapy-tx-marge.patch`. Avec `SOAPY_PLUTO_MARGE=1`, le journal Soapy donne toutes les 5 s la marge des blocs TX
+(tick du bloc moins « maintenant », estimé depuis les arrivées RX) au moment de la mise en file et de l'envoi :
+minimum, centiles, nombre de blocs sous 1,0 / 1,5 / 2,0 ms. Il compte aussi les **trous RX** (horodatage d'un bloc ≠
+tick attendu) à deux niveaux : blocs reconstitués par le fil RX du pilote (trous venus de la carte ou du réseau, plus
+les blocs jetés au réassemblage, comptés à part) et blocs lus par l'application (en plus : blocs écrasés quand la file
+de 16 blocs est pleine, application trop lente). srsenb ne vérifie pas cette continuité : un trou décale toute sa
+grille de sous-trames.
+
+**8 bits par défaut** (`IP_CS8=1`, depuis le 2026-11-30) : en 16 bits à 25 PRB (~18 000 datagrammes/s), la
+réception Ethernet du 7010 déborde même lissée (téléphone : DL BLER 18-24 %, UL 10-34 %, 11-13 % de blocs complétés
+par des zéros), contre DL ~10 % / UL ~5 % en 8 bits. `IP_CS8=0` (16 bits) seulement jusqu'à 15 PRB.
+
+**Lissage de l'envoi vers la carte** (même patch, actif par défaut dans l'image et `docker-compose.yml`) :
+`SOAPY_PLUTO_TX_GROUP=2` datagrammes par envoi, `SOAPY_PLUTO_TX_GAP_US=auto` (bloc étalé sur
+`SOAPY_PLUTO_TX_SPREAD=0,3` de sa durée : 100 µs à 25 PRB 8 bits, 43 µs à 25 PRB 16 bits ou 50 PRB 8 bits) ou un
+écart fixe en µs. `SOAPY_PLUTO_TX_GROUP=0` rend le comportement d'origine (bloc entier d'un coup). Sous charge, srsenb
+envoie plusieurs blocs en retard d'affilée ; ces rafales font déborder la réception Ethernet du 7010 (GEM du
+Zynq-7000). Essai du 2026-11-30 (téléphone, 25 PRB 8 bits, gadget en mode zéro) : sans lissage DL BLER 24 % /
+UL 9,8 % ; 2 datagrammes / 100 µs : **DL 8,3 et 10,5 % / UL 0,0 et 5,5 %** (deux essais), 17-18 Mbit/s ;
+1 / 50 µs : DL 11,5 % / UL 7,3 % ; 4 / 150 µs : sans gain. L'estimation est en retard d'une latence RX
+constante : étalonner le seuil de rejet avec `tsloop` (avance connue) dans la même image.
+
+Variables facultatives de `entrypoint.sh` (vides = `enb.conf` inchangé) : `ENB_LOG` (niveau de journal ; le
+niveau info ou debug coûte cher sous charge DL), `PUSCH_MAX_ITS` (demi-itérations turbo, défaut 8),
+`NOF_PHY_THREADS` (défaut 3), `PUSCH_8BIT` (`true` : décodeur 8 bits, expérimental). `CPUSET` dans
+`docker-compose.yml` réserve des cœurs de la VM au conteneur (ex. `1-3`).

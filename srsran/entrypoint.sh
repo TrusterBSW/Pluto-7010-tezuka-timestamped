@@ -20,7 +20,8 @@ TIME_ADV=${TIME_ADV:-40}             # time_adv_nsamples (valeur de Phil)
 MME_ADDR=${MME_ADDR:-127.0.1.100}    # mode enb : IP du MME externe
 ENB_BIND=${ENB_BIND:-127.0.1.1}      # mode enb : IP locale vers le MME / GTP
 MASQ_IF=${MASQ_IF:-}                 # interface de sortie Internet pour les UE (mode all/epc)
-IP_CS8=${IP_CS8:-0}                  # 1 : échantillons 8 bits sur le réseau (50 PRB sans overclock)
+IP_CS8=${IP_CS8:-1}                  # 1 (défaut) : 8 bits sur le réseau ; 0 : 16 bits, à éviter au-delà de 15 PRB
+ENB_LOG=${ENB_LOG:-}; PUSCH_MAX_ITS=${PUSCH_MAX_ITS:-}; NOF_PHY_THREADS=${NOF_PHY_THREADS:-}; PUSCH_8BIT=${PUSCH_8BIT:-}   # facultatifs, voir plus bas
 
 case "$PRB" in
   6)  TS_EVERY=1920; PRACH=0 ;;
@@ -60,6 +61,11 @@ set_key "$E" rx_gain "$RX_GAIN"
 set_key "$E" device_name soapy
 set_key "$E" device_args "$DEV_ARGS"
 set_key "$E" time_adv_nsamples "$TIME_ADV"
+# Réglages facultatifs (vides = enb.conf inchangé) : temps de calcul de srsenb par sous-trame
+[ -n "$ENB_LOG" ]         && set_key "$E" all_level "$ENB_LOG"              # warning (défaut), info, debug : coûteux sous charge
+[ -n "$PUSCH_MAX_ITS" ]   && set_key "$E" pusch_max_its "$PUSCH_MAX_ITS"    # demi-itérations turbo, défaut 8
+[ -n "$NOF_PHY_THREADS" ] && set_key "$E" nof_phy_threads "$NOF_PHY_THREADS" # défaut 3
+[ -n "$PUSCH_8BIT" ]      && set_key "$E" pusch_8bit_decoder "$PUSCH_8BIT"  # true : décodeur 8 bits (expérimental)
 for f in sib rr rb; do set_key "$E" "${f}_config" "$CFG/$f.conf"; done
 sed -i -E "s/(prach_freq_offset[[:space:]]*=[[:space:]]*)[0-9]+/\1${PRACH}/" "$CFG/sib.conf"
 

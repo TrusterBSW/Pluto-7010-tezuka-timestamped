@@ -53,6 +53,8 @@ RUN git clone --depth 1 -b sdr_gadget_timestamping https://github.com/pgreenland
  && cmake --build SoapyPlutoSDR/build -j"$(nproc)" && cmake --install SoapyPlutoSDR/build \
  && ldconfig && rm -rf SoapyPlutoSDR/build
 
+# Lissage par défaut de l'envoi vers la carte (soapy-tx-marge.patch) ; docker run -e SOAPY_PLUTO_TX_GROUP=0 pour l'enlever
+ENV SOAPY_PLUTO_TX_GROUP=2 SOAPY_PLUTO_TX_GAP_US=auto SOAPY_PLUTO_TX_SPREAD=0.3
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 RUN chmod +x /usr/local/bin/entrypoint.sh
 WORKDIR /root

@@ -18,7 +18,18 @@ services:
       - MME_ADDR=${MME_ADDR:-127.0.1.100}
       - ENB_BIND=${ENB_BIND:-127.0.1.1}
       - MASQ_IF=${MASQ_IF:-}
-      - IP_CS8=${IP_CS8:-0}     # 1 : échantillons 8 bits sur le réseau (sdr_ip_gadget modifié)
+      - IP_CS8=${IP_CS8:-1}     # 1 (défaut) : échantillons 8 bits sur le réseau ; 0 : 16 bits (≤ 15 PRB seulement)
+      - SOAPY_PLUTO_MARGE=${SOAPY_PLUTO_MARGE:-}   # non vide : marge TX dans le journal toutes les 5 s (soapy-tx-marge.patch)
+      # Lissage de l'envoi vers la carte : n datagrammes par envoi, bloc étalé sur 30 % de sa durée (auto)
+      # ou écart fixe en µs ; TX_GROUP=0 : bloc entier d'un coup (comportement d'origine)
+      - SOAPY_PLUTO_TX_GROUP=${SOAPY_PLUTO_TX_GROUP:-2}
+      - SOAPY_PLUTO_TX_GAP_US=${SOAPY_PLUTO_TX_GAP_US:-auto}
+      - SOAPY_PLUTO_TX_SPREAD=${SOAPY_PLUTO_TX_SPREAD:-0.3}
+      - ENB_LOG=${ENB_LOG:-}                       # niveau de journal srsenb (vide : warning)
+      - PUSCH_MAX_ITS=${PUSCH_MAX_ITS:-}
+      - NOF_PHY_THREADS=${NOF_PHY_THREADS:-}
+      - PUSCH_8BIT=${PUSCH_8BIT:-}
+    cpuset: "${CPUSET:-}"     # ex. 1-3 : cœurs de la VM réservés au conteneur (vide : tous)
     volumes:
       - ./config:/config:ro     # mettre ici user_db.csv (vos SIM)
     command: all
