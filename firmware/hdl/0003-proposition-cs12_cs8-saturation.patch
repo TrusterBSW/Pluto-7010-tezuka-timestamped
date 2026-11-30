@@ -1,0 +1,22 @@
+Proposition (non appliquée, non compilée) pour une v6 : arrondi 12 -> 8 bits avec saturation (réception 8 bits).
+Sans ce correctif, un échantillon ADC de +2040 à +2047 donne 127 + 1 = 128, lu -128. patch -p1 depuis maia-hdl/.
+--- a/projects/pluto/cs12_cs8.v	2026-11-28 22:55:44.106062367 +0100
++++ b/projects/pluto/cs12_cs8.v	2026-11-28 22:55:44.165061654 +0100
+@@ -8,7 +8,7 @@
+     reg signed [7:0] reduced_sample2;
+ 
+     always @(*) begin
+-       if (sample_in1[3]) begin
++       if (sample_in1[3] && (sample_in1[11:4] != 8'sd127)) begin
+         // Si le bit de poids faible est 1, ajouter 1 pour arrondir
+             reduced_sample1 = sample_in1[11:4] + 1;
+         end else begin
+@@ -16,7 +16,7 @@
+         reduced_sample1 = sample_in1[11:4];
+     end    
+ 
+-     if (sample_in2[3]) begin
++     if (sample_in2[3] && (sample_in2[11:4] != 8'sd127)) begin
+         // Si le bit de poids faible est 1, ajouter 1 pour arrondir
+             reduced_sample2 = sample_in2[11:4] + 1;
+         end else begin
