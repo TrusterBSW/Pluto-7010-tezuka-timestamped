@@ -66,7 +66,8 @@ PLUTO_IP=<board-ip> docker compose run --rm srsran probe
 PLUTO_IP=<board-ip> PRB=6 docker compose run --rm srsran all     # EPC + eNB
 ```
 Device args generated: `driver=plutosdr,hostname=<ip>,direct=1,timestamp_every=1920|3840|5760|11520,loopback=0`
-(6 / 15 / 25 / 50 PRB). For 50 PRB add `IP_CS8=1` (8-bit samples, `ip_cs8=1`). See [srsran/README.md](srsran/README.md).
+(6 / 15 / 25 / 50 PRB), plus `ip_cs8=1` (8-bit samples, the default since 2026-11-30; `IP_CS8=0` for 16-bit, only up
+to 15 PRB). See [srsran/README.md](srsran/README.md).
 
 ### 2G (osmo-trx)
 
@@ -109,6 +110,20 @@ Also tried and dropped (no measurable gain): CPU frequency scaling 666↔333 MHz
 - Max timestamped RX rate: 8.3 MS/s (original) → 12.2 (GSO, 16-bit) → **17.4 MS/s** (GSO, 8-bit). See [firmware/sdr_ip_gadget/README.md](firmware/sdr_ip_gadget/README.md).
 - **Bitstream v5 (2026-11-27)**: with the v3 bitstream, 8-bit transmit (`ip_cs8=1`) sent Q = 0 (real signal with a mirror image), and the second TX channel (2R2T) sent nothing at all (already the case in the original Tezuka bitstream). Both fixed and checked by AD9363 digital loopback and srsRAN 50 PRB runs; RX and 16-bit TX1 were not affected. Details in [firmware/hdl/README.md](firmware/hdl/README.md).
 - FM reception identical to the stock Tezuka bitstream.
+
+## 4G results with a phone (2026-11-30)
+
+25 PRB, 8-bit, band 25, phone on cable: **downlink 10.8 → 18–22 Mbit/s, uplink BLER 45 % → 0–4 %** (downlink BLER
+~25 % → 8–12 %).
+- Cause: the board's Ethernet MAC (Zynq-7000 GEM) drops ~0.1–0.2 % of the UDP datagrams sent by the PC (receive FIFO
+  overruns, worse when several blocks arrive back to back). The board daemon then dropped the whole TX block, and the
+  DAC replayed its last 32 samples for 1 ms instead of going silent: the phone lost its timing, so the uplink failed.
+- Fix 1, board (`sdr_ip_gadget` "zero-fill" mode, on by default in the SD image): an incomplete TX block is still sent
+  on time, the missing datagrams replaced by zeros (~126 µs gap instead of 1 ms of garbage). Uplink BLER 41 → 2.6 %.
+- Fix 2, PC (SoapyPlutoSDR, on by default in the Docker image): the datagrams of each block are spread over 30 % of
+  its duration (2 at a time), which breaks srsenb's catch-up bursts. Fewer datagrams lost, downlink 15 → 18–22 Mbit/s.
+- 16-bit at 25 PRB (~18,000 datagrams/s) stays beyond what the GEM can take: use 8-bit from 25 PRB up.
+Details: [firmware/sdr_ip_gadget/README.md](firmware/sdr_ip_gadget/README.md) and [srsran/README.md](srsran/README.md).
 
 ## Known limitations
 

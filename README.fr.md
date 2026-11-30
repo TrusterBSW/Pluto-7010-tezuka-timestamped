@@ -64,7 +64,8 @@ PLUTO_IP=<ip-carte> docker compose run --rm srsran probe
 PLUTO_IP=<ip-carte> PRB=6 docker compose run --rm srsran all     # EPC + eNB
 ```
 Arguments générés : `driver=plutosdr,hostname=<ip>,direct=1,timestamp_every=1920|3840|5760|11520,loopback=0`
-(6 / 15 / 25 / 50 PRB). Pour 50 PRB, ajouter `IP_CS8=1` (échantillons 8 bits, `ip_cs8=1`). Voir [srsran/README.md](srsran/README.md).
+(6 / 15 / 25 / 50 PRB), plus `ip_cs8=1` (échantillons 8 bits, par défaut depuis le 2026-11-30 ; `IP_CS8=0` pour le
+16 bits, seulement jusqu'à 15 PRB). Voir [srsran/README.md](srsran/README.md).
 
 ### 2G (osmo-trx)
 
@@ -108,6 +109,23 @@ recompilé avec cpufreq) et power-down automatique de la DDR3. Recette et chiffr
 - Débit RX horodaté maximal : 8,3 Méch/s (origine) → 12,2 (GSO, 16 bits) → **17,4 Méch/s** (GSO, 8 bits). Voir [firmware/sdr_ip_gadget/README.md](firmware/sdr_ip_gadget/README.md).
 - **Bitstream v5 (2026-11-27)** : avec le bitstream v3, l'émission 8 bits (`ip_cs8=1`) envoyait Q = 0 (signal réel avec image miroir), et la 2e voie TX (2R2T) n'émettait rien du tout (déjà le cas dans le bitstream Tezuka d'origine). Les deux sont corrigés, vérifiés par rebouclage numérique AD9363 et des essais srsRAN 50 PRB ; réception et TX1 16 bits non touchés. Détails dans [firmware/hdl/README.md](firmware/hdl/README.md).
 - Réception FM identique à celle du bitstream Tezuka d'origine.
+
+## Résultats 4G avec un téléphone (2026-11-30)
+
+25 PRB, 8 bits, bande 25, téléphone en câble : **voie descendante 10,8 → 18-22 Mbit/s, BLER montante 45 % → 0-4 %**
+(BLER descendante ~25 % → 8-12 %).
+- Cause : la carte réseau de la carte (GEM du Zynq-7000) perd ~0,1-0,2 % des datagrammes UDP envoyés par le PC
+  (débordements de son FIFO de réception, pires quand plusieurs blocs arrivent d'affilée). Le démon de la carte jetait
+  alors tout le bloc TX, et le CNA rejouait ses 32 derniers échantillons pendant 1 ms au lieu de se taire : le téléphone
+  perdait sa synchronisation, d'où les erreurs montantes.
+- Correctif 1, carte (`sdr_ip_gadget` en « mode zéro », actif par défaut dans l'image SD) : un bloc TX incomplet part
+  quand même, à l'heure, les datagrammes manquants remplacés par des zéros (trou de ~126 µs au lieu d'1 ms de boucle).
+  BLER montante 41 → 2,6 %.
+- Correctif 2, PC (SoapyPlutoSDR, actif par défaut dans l'image Docker) : les datagrammes de chaque bloc sont étalés
+  sur 30 % de sa durée (2 par 2), ce qui casse les rafales de rattrapage de srsenb. Moins de pertes, voie descendante
+  15 → 18-22 Mbit/s.
+- En 16 bits à 25 PRB (~18 000 datagrammes/s), le GEM ne suit pas : utiliser le 8 bits dès 25 PRB.
+Détails : [firmware/sdr_ip_gadget/README.md](firmware/sdr_ip_gadget/README.md) et [srsran/README.md](srsran/README.md).
 
 ## Limites connues
 
