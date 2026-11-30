@@ -1,0 +1,195 @@
+--- a/thread_write.c
++++ b/thread_write.c
+@@ -75,6 +75,23 @@
+ 	/* Current amount of IIO buffer space used (bytes) */
+ 	size_t iio_buffer_used;
+ 
++	/*
++	** Zero-fill mode (timestamping only; default 1, SDR_IP_GADGET_ZEROFILL=0 restores the original behaviour):
++	** a block missing datagrams is still sent, on time, instead of being dropped (the DAC would otherwise replay
++	** its last 32 samples for the whole block, which knocks an LTE phone out of sync).
++	** 1: missing datagrams replaced by zeros; 2: whole incomplete block replaced by zeros (silence).
++	** A datagram of a newer block completes and sends the current one, then starts the new one (no longer dropped).
++	*/
++	int zf_mode;
++	bool zf_have;
++	uint64_t zf_seqno;
++	uint64_t zf_next_min;
++	uint8_t zf_count;
++	uint8_t zf_mask[32];
++	size_t zf_payload;
++	unsigned long long zf_complete, zf_filled_blocks, zf_filled_dgrams, zf_zero_blocks, zf_stale, zf_bad;
++	struct timespec zf_last_stats;
++
+ 	#if GENERATE_STATS
+ 	/* Stats reporting timer */
+ 	int stats_timerfd;
+@@ -109,6 +126,7 @@
+ /* Private functions */
+ static int handle_eventfd_thread(state_t *state);
+ static int handle_socket(state_t *state);
++static int handle_socket_zf(state_t *state);
+ #if GENERATE_STATS
+ static int handle_stats_timer(state_t *state);
+ #endif
+@@ -236,7 +254,11 @@
+ 
+ 	/* Register data socket with epoll */
+ 	epoll_event.events = EPOLLIN;
+-	epoll_event.data.ptr = handle_socket;
++	const char *zf_env = getenv("SDR_IP_GADGET_ZEROFILL");
++	state.zf_mode = !thread_args->timestamping_enabled ? 0 : (zf_env ? atoi(zf_env) : 1);
++	if ((state.zf_mode != 1) && (state.zf_mode != 2)) state.zf_mode = 0;
++	DEBUG_PRINT("Zero-fill mode: %d\n", state.zf_mode);
++	epoll_event.data.ptr = state.zf_mode ? (void *)handle_socket_zf : (void *)handle_socket;
+ 	if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, state.thread_args->input_fd, &epoll_event) < 0)
+ 	{
+ 		perror("Failed to register data socket readable with epoll");
+@@ -594,6 +616,147 @@
+ 	return 0;
+ }
+ 
++/* Zero-fill mode helpers */
++static uint8_t zf_pkt[65536];
++
++static size_t zf_len(const state_t *s, unsigned idx)
++{
++	size_t data = s->iio_buffer_size - sizeof(uint64_t);
++	if ((unsigned)idx + 1U < s->zf_count) return s->zf_payload;
++	return data - (size_t)(s->zf_count - 1U) * s->zf_payload;
++}
++
++static void zf_stats(state_t *s)
++{
++	struct timespec now;
++	clock_gettime(CLOCK_MONOTONIC, &now);
++	if ((now.tv_sec - s->zf_last_stats.tv_sec) < 5) return;
++	s->zf_last_stats = now;
++	FILE *f = fopen("/tmp/sdr_ip_gadget_tx.stats", "w");
++	if (!f) return;
++	fprintf(f, "mode=%d complets=%llu completes_par_zeros=%llu datagrammes_zeros=%llu blocs_mis_a_zero=%llu "
++	        "perimes=%llu invalides=%llu\n", s->zf_mode, s->zf_complete, s->zf_filled_blocks, s->zf_filled_dgrams,
++	        s->zf_zero_blocks, s->zf_stale, s->zf_bad);
++	fclose(f);
++}
++
++static void zf_start(state_t *s, const data_ip_hdr_t *h)
++{
++	uint8_t *buffer = iio_buffer_start(s->iio_tx_buffer);
++	s->zf_have = true;
++	s->zf_seqno = h->seqno;
++	s->zf_count = h->block_count;
++	memset(s->zf_mask, 0, sizeof(s->zf_mask));
++	*((uint64_t *)buffer) = h->seqno;
++}
++
++static void zf_push(state_t *s)
++{
++	uint8_t *buffer = iio_buffer_start(s->iio_tx_buffer);
++	unsigned missing = 0;
++	for (unsigned i = 0; i < s->zf_count; i++)
++		if (!(s->zf_mask[i >> 3] & (1U << (i & 7)))) missing++;
++	if (missing) {
++		if ((s->zf_mode == 2) || (0 == s->zf_payload)) {
++			memset(buffer + sizeof(uint64_t), 0, s->iio_buffer_size - sizeof(uint64_t));
++			s->zf_zero_blocks++;
++		} else {
++			for (unsigned i = 0; i < s->zf_count; i++)
++				if (!(s->zf_mask[i >> 3] & (1U << (i & 7))))
++					memset(buffer + sizeof(uint64_t) + (size_t)i * s->zf_payload, 0, zf_len(s, i));
++			s->zf_filled_blocks++;
++			s->zf_filled_dgrams += missing;
++		}
++	} else {
++		s->zf_complete++;
++	}
++	if (iio_buffer_push(s->iio_tx_buffer) != (ssize_t)s->iio_buffer_size) {
++		#if GENERATE_STATS
++		s->overflows++;
++		#endif
++	}
++	s->zf_have = false;
++	s->zf_next_min = s->zf_seqno + s->buffer_size_samples;
++}
++
++static int handle_socket_zf(state_t *s)
++{
++	data_ip_hdr_t h;
++	struct iovec iov[2];
++	struct msghdr msg;
++	memset(&msg, 0, sizeof(msg));
++	iov[0].iov_base = &h;
++	iov[0].iov_len = sizeof(h);
++	iov[1].iov_base = zf_pkt;
++	iov[1].iov_len = sizeof(zf_pkt);
++	msg.msg_iov = iov;
++	msg.msg_iovlen = 2;
++
++	for (;;)
++	{
++		int rc = recvmsg(s->thread_args->input_fd, &msg, 0);
++		if (-1 == rc)
++		{
++			if ((EWOULDBLOCK != errno) && (EAGAIN != errno))
++			{
++				perror("Receive failed");
++				return 1;
++			}
++			break;
++		}
++		if (((size_t)rc < sizeof(h)) || (SDR_IP_GADGET_MAGIC != h.magic)) continue;
++		size_t len = (size_t)rc - sizeof(h);
++		if ((0 == h.block_count) || (h.block_index >= h.block_count)) { s->zf_bad++; continue; }
++
++		if (s->zf_have && (h.seqno != s->zf_seqno))
++		{
++			if (h.seqno < s->zf_seqno) { s->zf_stale++; continue; }
++			/* Datagram of a newer block: send the current one now, completed */
++			zf_push(s);
++		}
++		if (!s->zf_have)
++		{
++			if (h.seqno < s->zf_next_min) { s->zf_stale++; continue; }
++			zf_start(s, &h);
++		}
++		if (h.block_count != s->zf_count) { s->zf_bad++; continue; }
++
++		/*
++		** Datagram size: all full except the last, constant for the stream. The Soapy driver sends the last
++		** datagram of a block with sizeof(data_ip_hdr_t) extra bytes (read past its buffer): accept a longer last
++		** datagram and keep only the expected length, as the original receive path does by truncation.
++		** The full size is learnt from a non-last datagram only.
++		*/
++		if (0 == s->zf_payload)
++		{
++			if ((h.block_index + 1U < h.block_count) || (1 == h.block_count))
++				s->zf_payload = (1 == h.block_count) ? (s->iio_buffer_size - sizeof(uint64_t)) : len;
++			else { s->zf_bad++; continue; }
++		}
++		size_t want = zf_len(s, h.block_index);
++		if (h.block_index + 1U < h.block_count) { if (len != want) { s->zf_bad++; continue; } }
++		else { if (len < want) { s->zf_bad++; continue; } len = want; }
++		size_t off = sizeof(uint64_t) + (size_t)h.block_index * s->zf_payload;
++		if ((off + len) > s->iio_buffer_size) { s->zf_bad++; continue; }
++
++		uint8_t *buffer = iio_buffer_start(s->iio_tx_buffer);
++		memcpy(buffer + off, zf_pkt, len);
++		s->zf_mask[h.block_index >> 3] |= (uint8_t)(1U << (h.block_index & 7));
++
++		/* Complete? */
++		unsigned have = 0;
++		for (unsigned i = 0; i < s->zf_count; i++)
++			if (s->zf_mask[i >> 3] & (1U << (i & 7))) have++;
++		if (have == s->zf_count)
++		{
++			zf_push(s);
++			break;
++		}
++	}
++	zf_stats(s);
++	return 0;
++}
++
+ #if GENERATE_STATS
+ static int handle_stats_timer(state_t *state)
+ {
