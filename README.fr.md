@@ -26,7 +26,7 @@ Firmware Tezuka pour la carte **HamGeek Fishball** (clone Pluto+ : Zynq XC7Z010,
 | `gsm/` | image Docker : osmo-trx-soapy + pile Osmocom, **prête à configurer, rien n'est configuré** |
 | `docs/RESEAU-sdr.md` | réseau entre la carte et le PC (ports, pare-feu, réglages) |
 | `docs/2G-osmocom.md`, `docs/ECO-energie.md` | notes 2G, mesures du mode éco |
-| `edgephy/` | image edge PHY EuroDOCSIS (4 × J.83-A descendants dans le FPGA, démon, cœurs HLS), utilisée en descendants supplémentaires du CMTS du Pluto 7020 : 8 DS à 343-364 Mbit/s avec sdr-cmts `--ds-gap 306e6:48e6` ; correctif de relance du démon, [README](edgephy/README.md) |
+| `edgephy/` | **déplacé dans le dépôt edge-phy** (2026-12-03, avec l'historique) : image edge PHY EuroDOCSIS (4 × J.83-A descendants dans le FPGA, démon, cœurs HLS), utilisée en descendants supplémentaires du CMTS du Pluto 7020 : 8 DS à 343-364 Mbit/s avec sdr-cmts `--ds-gap 306e6:48e6` ; correctif de relance du démon, [README](edgephy/README.md) |
 | `docs/VERIF-SUR-PLACE-7010.md` | vérifications sur place quand la carte a disparu du réseau |
 
 ## Contenu de l'image SD
