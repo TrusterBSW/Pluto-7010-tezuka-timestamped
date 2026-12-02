@@ -19,6 +19,13 @@ start() {
 	command -v webui >/dev/null 2>&1 && webui off >/dev/null 2>&1
 	killall maia-httpd 2>/dev/null
 	rm -f "$PIDF.stop"
+	# fragments IP : chaque groupe (6 032 octets) arrive en 5 fragments. Un fragment perdu (debordement de la FIFO
+	# de reception du GEM) laisse un datagramme incomplet en reassemblage pendant ipfrag_time (30 s) ; au-dela de
+	# ipfrag_high_thresh (4 Mo), le noyau 6.12 jette TOUS les fragments : plus aucun groupe, descendant fige
+	# (mesure sur le 7020 le 2026-12-02, Pluto-7020 875bf60). 1 s et 64 Mo : une perte = un groupe nul.
+	echo 67108864 > /proc/sys/net/ipv4/ipfrag_high_thresh 2>/dev/null
+	echo 50331648 > /proc/sys/net/ipv4/ipfrag_low_thresh 2>/dev/null
+	echo 1 > /proc/sys/net/ipv4/ipfrag_time 2>/dev/null
 	(
 		while :; do
 			logger -t edgephy "edgephy_tx -f $FREQ -a $ATT -q $QAM -m $MASK -s $SCALE -i $INVERT"
